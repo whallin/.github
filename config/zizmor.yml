@@ -1,0 +1,10 @@
+# Org-wide zizmor settings. security.yml loads this file via --config (.github/actions/central-config).
+# Run locally with `zizmor --config config/zizmor.yml .`.
+# Because zizmor accepts one config file, central-config appends repo-specific `rules:` from
+# `.github/zizmor.yml` unless the rule is already defined here. For single-line exceptions, use
+# `# zizmor: ignore[rule] reason` inline.
+#
+# Every exception must state its reason. Keep `rules:` last.
+rules:
+  dangerous-triggers:
+    ignore: []

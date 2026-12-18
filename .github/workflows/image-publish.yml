@@ -1,0 +1,451 @@
+# Builds one image once and publishes it: pushed by digest and untagged, with SLSA v1 provenance
+# (mode=max) and an SBOM; that digest is scanned with Trivy and smoke-tested; only if both pass does it get
+# its tags (a registry-side copy of the index, so the digest and its attestations stay as built), then a
+# keyless cosign signature. A vulnerable or broken image is never tagged. The workflow holds no secrets: a
+# caller passes the optional ones (`secrets:`), and ghcr.io needs only the workflow token.
+#
+# Why the registry copy is what is scanned and tested: a docker tarball cannot carry attestations (the
+# docker exporter rejects an image index) and Trivy does not read an OCI archive, so a tarball and the
+# pushed image would be two different artifacts. Scanning the digest that gets the tags is the strongest
+# form of "what is scanned is what is published". If scan or smoke fails, the untagged digest stays in the
+# registry for package-prune; nothing is tagged or signed.
+#
+# SLSA Build L3 for ghcr.io: the provenance and the signature cannot be forged by the caller's build
+# steps. Four jobs:
+#   build         the only job that builds. No `id-token`. The caller's Dockerfile runs inside BuildKit's
+#                 containers, which get none of the runner's ACTIONS_ID_TOKEN_REQUEST_* variables; no
+#                 caller-supplied command runs on the runner.
+#   verify        Trivy and the caller's `smoke` command (the caller's code). No `id-token`, read-only.
+#   release       tags and the cosign signature. `id-token: write`, and runs no caller code: no checkout, no
+#                 caller-supplied command, only fixed steps on the digest and tags that `build` output and
+#                 `verify` passed. The certificate names this workflow.
+#   after-release the caller's `verify` command (the caller's code), after the signature. No `id-token`.
+# A job that can request an OIDC token never executes caller code, so a caller cannot get a signing
+# certificate for this workflow's identity. See docs/image-pipeline.md.
+#
+# Version tags (X.Y.Z, X.Y, latest) come only from a GitHub release; every other merge to the default
+# branch gets commit tags. A release made with the workflow token starts no workflow, so a caller runs
+# version.yml first in its main-push workflow and calls this with `tags-mode` `release` and the
+# `version` output when `released` is true, `commit` otherwise (a v* tag push, `auto`, still works).
+# Pull requests publish nothing. Callers grant the job
+#   contents: read     the checkout
+#   packages: write    the push to ghcr.io
+#   id-token: write    cosign's keyless signature (the `release` job)
+# No `attestations: write`: the provenance is BuildKit's and the signature is cosign's, neither uses
+# GitHub's attestation store.
+#
+# Defaults: ghcr.io with the workflow token on a GitHub-hosted runner.
+#
+# The signature's certificate names this reusable workflow, not the caller: verify with
+#   cosign verify <image>@<digest> \
+#     --certificate-identity-regexp '^https://github\.com/whallin/\.github/\.github/workflows/image-publish\.yml@' \
+#     --certificate-github-workflow-repository whallin/<repo> \
+#     --certificate-oidc-issuer https://token.actions.githubusercontent.com
+name: Image publish
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: 'Runner label; needs Docker'
+        type: string
+        default: ubuntu-24.04
+      registry:
+        description: "Registry to push to; only ghcr.io (the workflow token) is supported"
+        type: string
+        default: ghcr.io
+      image:
+        description: "Image name, with registry; default <registry>/<owner>/<repo>"
+        type: string
+        default: ""
+      context:
+        type: string
+        default: "."
+      file:
+        description: "Dockerfile, relative to the repository root"
+        type: string
+        default: Dockerfile
+      target:
+        description: "Build stage"
+        type: string
+        default: ""
+      build-args:
+        description: "Newline-separated build arguments (no secrets)"
+        type: string
+        default: ""
+      packages-secret:
+        description: "Pass the workflow token as the BuildKit secret `github_packages_token` (reads @whallin packages from GitHub Packages; grant packages: read or write)"
+        type: boolean
+        default: false
+      ref:
+        description: "Commit, branch or tag to build; default the triggering commit. A workflow_run caller passes github.event.workflow_run.head_sha"
+        type: string
+        default: ""
+      tags-mode:
+        description: "Which tags a run gets (the default `tags` of each): `commit` is sha-<short> and the branch name (a moving `main`), for a merge that is not a release; `release` is the version tags (X.Y.Z, X.Y, X, latest, plus sha-<short>) and needs `version`, for a run after a GitHub release; `auto` follows the event: a v* tag push gets the version tags, a branch run the branch name and sha-<short>. Version tags come only from a release: see docs/image-pipeline.md"
+        type: string
+        default: auto
+      version:
+        description: "Version for `tags-mode: release` without a prefix, usually the `version` output of version.yml"
+        type: string
+        default: ""
+      tags:
+        description: "docker/metadata-action rules replacing the defaults of `tags-mode`; `type=raw,value=...` for explicit tags (an image whose versions are not semver passes its own). A bare `0` is never tagged for a 0.x version"
+        type: string
+        default: ""
+      sha-tag-long:
+        description: "Also tag sha-<40-character commit>, for the same commit as the short sha tag"
+        type: boolean
+        default: false
+      labels:
+        description: "Extra image labels, one key=value per line, on top of metadata-action's OCI labels"
+        type: string
+        default: ""
+      reproducible:
+        description: "Set SOURCE_DATE_EPOCH (build argument) and rewrite layer timestamps with it, and pin the created label to it, so a rebuild of the same inputs gives the same digest"
+        type: boolean
+        default: false
+      source-date-epoch:
+        description: "The epoch for `reproducible`, in seconds; default the commit's committer time"
+        type: string
+        default: ""
+      layer-compression:
+        description: "Layer compression of the pushed image: zstd (smaller; needs Docker Engine 23+, containerd 1.5+ or Podman 4+ to pull) or gzip"
+        type: string
+        default: zstd
+      cache-scope:
+        description: "Name of the layer cache (GitHub Actions cache); default the repository name"
+        type: string
+        default: ""
+      ignore-file:
+        description: "Trivy ignore file in the caller's repository, every entry with a reason"
+        type: string
+        default: .trivyignore
+      smoke:
+        description: "Shell command run on the pushed digest, in the checkout, before anything is tagged. IMAGE_REF is <image>@<digest>, already pulled into Docker; IMAGE, DIGEST and TAG (the first tag) are set too. A failure stops the publish. Empty: no smoke test"
+        type: string
+        default: ""
+      smoke-artifact:
+        description: "Path glob uploaded as an artifact after the smoke command, pass or fail"
+        type: string
+        default: ""
+      verify:
+        description: "Shell command run after the tags and the signature, in the checkout, with IMAGE, DIGEST and TAGS (one per line) in the environment; a failure fails the job"
+        type: string
+        default: ""
+      concurrency-group:
+        description: "Concurrency group replacing the default (one per repository and ref); runs queue and are never canceled"
+        type: string
+        default: ""
+      timeout-minutes:
+        type: number
+        default: 90
+    outputs:
+      digest:
+        description: "Pushed image digest"
+        value: ${{ jobs.build.outputs.digest }}
+      image:
+        description: "Image name"
+        value: ${{ jobs.build.outputs.image }}
+      tags:
+        description: "Pushed tags, one per line"
+        value: ${{ jobs.build.outputs.tags }}
+
+permissions: {}
+
+# One publish at a time per repository and ref (or the caller's group), queued and never canceled: a
+# canceled run could leave a pushed digest untagged or unsigned. At the workflow, not per job, so a
+# second run does not start its build between the first one's jobs and tag in a different order.
+concurrency:
+  group: ${{ inputs.concurrency-group != '' && inputs.concurrency-group || format('image-publish-{0}-{1}', github.repository, github.ref) }}
+  queue: max
+
+jobs:
+  # Builds and pushes the digest. Runs no caller code on the runner: the Dockerfile runs in BuildKit.
+  build:
+    name: Build image
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      packages: write # The push to ghcr.io.
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+      image: ${{ steps.name.outputs.image }}
+      tags: ${{ steps.tags.outputs.tags }}
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - id: commit
+        env:
+          BUILD_ARGS: ${{ inputs.build-args }}
+          LABELS: ${{ inputs.labels }}
+          REPRODUCIBLE: ${{ inputs.reproducible }}
+          EPOCH: ${{ inputs.source-date-epoch }}
+          RULES: ${{ inputs.tags }}
+          MODE: ${{ inputs.tags-mode }}
+          VERSION: ${{ inputs.version }}
+          LONG_SHA: ${{ inputs.sha-tag-long }}
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [ "$REPRODUCIBLE" = true ]; then
+            epoch="${EPOCH:-$(git log -1 --format=%ct)}"
+            created="$(date -u -d "@$epoch" +%FT%TZ)"
+            echo "SOURCE_DATE_EPOCH=$epoch ($created)"
+            BUILD_ARGS="${BUILD_ARGS:+$BUILD_ARGS$'\n'}SOURCE_DATE_EPOCH=$epoch"
+            LABELS="${LABELS:+$LABELS$'\n'}org.opencontainers.image.created=$created"
+            echo "rewrite=,rewrite-timestamp=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -z "$RULES" ]; then
+            case "$MODE" in
+              auto) RULES=$'type=ref,event=branch\ntype=semver,pattern={{version}}\ntype=semver,pattern={{major}}.{{minor}}\ntype=semver,pattern={{major}}\ntype=sha,format=short' ;;
+              commit) RULES=$'type=ref,event=branch\ntype=sha,format=short' ;;
+              release)
+                if [ -z "$VERSION" ]; then echo "::error::tags-mode release needs the version input"; exit 1; fi
+                RULES="type=semver,pattern={{version}},value=$VERSION"$'\n'"type=semver,pattern={{major}}.{{minor}},value=$VERSION"$'\n'"type=semver,pattern={{major}},value=$VERSION"$'\ntype=raw,value=latest\ntype=sha,format=short' ;;
+              *) echo "::error::tags-mode must be auto, commit or release, not '$MODE'"; exit 1 ;;
+            esac
+          fi
+          if [ "$MODE" = commit ] && [ "$GITHUB_REF_TYPE" = tag ]; then echo "::error::tags-mode commit on a tag; a tag is a release"; exit 1; fi
+          if [ "$LONG_SHA" = true ]; then RULES="${RULES:+$RULES$'\n'}type=sha,format=long"; fi
+          {
+            echo "build-args<<WHALLIN_EOF"; echo "$BUILD_ARGS"; echo "WHALLIN_EOF"
+            echo "labels<<WHALLIN_EOF"; echo "$LABELS"; echo "WHALLIN_EOF"
+            echo "tag-rules<<WHALLIN_EOF"; echo "$RULES"; echo "WHALLIN_EOF"
+          } >> "$GITHUB_OUTPUT"
+      - id: name
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          IMAGE: ${{ inputs.image }}
+          CACHE_SCOPE: ${{ inputs.cache-scope }}
+          PACKAGES_SECRET: ${{ inputs.packages-secret }}
+          GITHUB_PACKAGES_TOKEN: ${{ github.token }}
+          WRITE: ${{ github.ref_name == github.event.repository.default_branch }}
+        run: |
+          if [ "$REGISTRY" != ghcr.io ]; then echo "::error::Only ghcr.io is supported, not '$REGISTRY'"; exit 1; fi
+          image="${IMAGE:-$REGISTRY/$GITHUB_REPOSITORY}"
+          echo "image=${image,,}" >> "$GITHUB_OUTPUT"
+          {
+            echo "secrets<<WHALLIN_EOF"
+            if [ "$PACKAGES_SECRET" = true ]; then echo "github_packages_token=$GITHUB_PACKAGES_TOKEN"; fi
+            echo "WHALLIN_EOF"
+          } >> "$GITHUB_OUTPUT"
+          # BuildKit's layer cache. Push-by-digest needs a docker-container builder (the Docker daemon's
+          # own `docker` driver rejects it). GitHub-hosted runners get a fresh builder per job and use the
+          # Actions cache, written only from the default branch (a pull request's cache is private to it,
+          # and main reads only its own).
+          scope="${CACHE_SCOPE:-${GITHUB_REPOSITORY#*/}}"
+          echo "cache-from=type=gha,scope=$scope" >> "$GITHUB_OUTPUT"
+          if [ "$WRITE" = true ]; then echo "cache-to=type=gha,scope=$scope,mode=max" >> "$GITHUB_OUTPUT"; fi
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.name.outputs.image }}
+          tags: ${{ steps.commit.outputs.tag-rules }}
+          labels: ${{ steps.commit.outputs.labels }}
+        env:
+          # Tag by the commit built, not the one that triggered the caller (a workflow_run's is the
+          # default branch's head).
+          GITHUB_SHA: ${{ steps.commit.outputs.sha }}
+      # metadata-action emits a bare major for 0.x as well; 0.x stays unstable, so no `:0`.
+      - id: tags
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          IMAGE: ${{ steps.name.outputs.image }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          if { [ "$REF_TYPE" = tag ] && [[ "$REF_NAME" == v0.* ]]; } || [[ "$VERSION" == 0.* ]]; then
+            TAGS="$(grep -vxF "$IMAGE:0" <<< "$TAGS" || true)"
+          fi
+          if [ -z "$TAGS" ]; then echo "::error::No tags: the tag rules gave none for this event"; exit 1; fi
+          { echo "tags<<WHALLIN_EOF"; echo "$TAGS"; echo "WHALLIN_EOF"; } >> "$GITHUB_OUTPUT"
+      # One build, pushed by digest and untagged (`tags` would turn it into a tagged push, which
+      # push-by-digest rejects), with SLSA v1 provenance asked for by version so its layout never depends
+      # on the builder's default, and the SBOM from a pinned scanner.
+      # unpack=false: BuildKit unpacks into an image store by default, which it refuses together with
+      # rewrite-timestamp; the pushed digest is the same either way. Layers are recompressed to the chosen algorithm (OCI media
+      # types, which zstd needs) so the push is the same size whatever the build cache holds.
+      - name: Build and push by digest
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.file }}
+          target: ${{ inputs.target }}
+          build-args: ${{ steps.commit.outputs.build-args }}
+          platforms: linux/amd64
+          # Base images are digest-pinned where they can be; pull anyway so a moved tag is noticed.
+          pull: true
+          push: false
+          outputs: type=image,name=${{ steps.name.outputs.image }},push-by-digest=true,name-canonical=true,push=true,unpack=false,compression=${{ inputs.layer-compression }},force-compression=true,oci-mediatypes=true${{ steps.commit.outputs.rewrite }}
+          provenance: mode=max,version=v1
+          sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
+          cache-from: ${{ steps.name.outputs.cache-from }}
+          cache-to: ${{ steps.name.outputs.cache-to }}
+          labels: ${{ steps.meta.outputs.labels }}
+          github-token: ""
+          secrets: ${{ steps.name.outputs.secrets }}
+      # The digest is the image index the attestations are part of; make sure it resolves and has them.
+      - name: Check the pushed digest
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{json .Provenance}}' | jq -e 'length > 0' > /dev/null
+          docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{json .SBOM}}' | jq -e 'length > 0' > /dev/null
+
+  # Scan and smoke on the pushed digest. The caller's `smoke` command runs here, so this job has no
+  # `id-token`: it cannot ask for an OIDC token, whatever the command does. Failing here stops `release`.
+  verify:
+    name: Scan and smoke-test image
+    needs: build
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      packages: read # The pull from ghcr.io.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Scan image
+        uses: $/.github/actions/trivy-image
+        with:
+          image: ${{ needs.build.outputs.image }}@${{ needs.build.outputs.digest }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ github.token }}
+          ignore-file: ${{ inputs.ignore-file }}
+          title: ${{ needs.build.outputs.image }}
+      - name: Smoke
+        if: inputs.smoke != ''
+        env:
+          SMOKE: ${{ inputs.smoke }}
+          IMAGE: ${{ needs.build.outputs.image }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          TAGS: ${{ needs.build.outputs.tags }}
+        run: |
+          IMAGE_REF="$IMAGE@$DIGEST"
+          TAG="$(head -n1 <<< "$TAGS")"
+          export IMAGE_REF TAG
+          echo "IMAGE_REF=$IMAGE_REF"
+          docker pull --quiet "$IMAGE_REF" > /dev/null
+          bash -eo pipefail -c "$SMOKE"
+      - name: Upload smoke artifact
+        if: always() && inputs.smoke-artifact != ''
+        # Artifact storage can be full; missing smoke logs must not block publishing.
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-publish-smoke-${{ needs.build.outputs.sha }}
+          path: ${{ inputs.smoke-artifact }}
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
+
+  # Tag and sign: this job's only inputs from the caller are the digest, image name and tags that `build`
+  # output after `verify` passed. It has no checkout and runs no caller-supplied command, so it is the
+  # only job with `id-token: write`, and the only one that signs.
+  release:
+    name: Tag and sign image
+    needs: [build, verify]
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      packages: write # The tags on ghcr.io.
+      id-token: write # cosign's keyless signature.
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      # Scan and smoke passed: point the tags at the digest (a registry-side copy of the index, so the
+      # digest and its attestations stay as built).
+      - name: Tag
+        env:
+          IMAGE: ${{ needs.build.outputs.image }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          TAGS: ${{ needs.build.outputs.tags }}
+        run: |
+          # The values are the caller's by way of `build`; only an image digest and tags of this image pass.
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then echo "::error::Not an image digest: $DIGEST"; exit 1; fi
+          args=()
+          while IFS= read -r t; do
+            [ -n "$t" ] || continue
+            if [[ "$t" != "$IMAGE":* ]]; then echo "::error::$t is not a tag of $IMAGE"; exit 1; fi
+            args+=(--tag "$t")
+          done <<< "$TAGS"
+          docker buildx imagetools create "${args[@]}" "$IMAGE@$DIGEST"
+          # A tag names the built digest when its manifest, byte for byte, hashes to it (the index carries
+          # the attestations, so they are the same too; checked on the digest above). The raw manifest is
+          # read instead of a --format template, which older buildx releases on the runners print differently.
+          while IFS= read -r t; do
+            [ -n "$t" ] || continue
+            got="sha256:$(docker buildx imagetools inspect --raw "$t" | sha256sum | cut -d' ' -f1)"
+            if [ "$got" != "$DIGEST" ]; then echo "::error::$t is $got, not the built $DIGEST"; exit 1; fi
+          done <<< "$TAGS"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      # Keyless: the certificate binds the signature to this workflow through GitHub's OIDC identity.
+      - name: Sign
+        env:
+          IMAGE: ${{ needs.build.outputs.image }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          TAGS: ${{ needs.build.outputs.tags }}
+        run: |
+          cosign sign --yes "$IMAGE@$DIGEST"
+          cosign verify "$IMAGE@$DIGEST" \
+            --certificate-identity-regexp '^https://github\.com/whallin/\.github/\.github/workflows/image-publish\.yml@' \
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          {
+            echo "### Published"
+            echo
+            echo "\`$IMAGE@$DIGEST\`, signed keylessly by whallin/.github's image-publish.yml for $GITHUB_REPOSITORY; SLSA v1 provenance and an SBOM are attached. Tags:"
+            echo
+            while IFS= read -r t; do echo "- \`$t\`"; done <<< "$TAGS"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The caller's `verify` command, after the tags and the signature. Caller code, so no `id-token`.
+  after-release:
+    name: Verify published image
+    if: inputs.verify != ''
+    needs: [build, release]
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      packages: read # The pull from ghcr.io.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Verify
+        env:
+          VERIFY: ${{ inputs.verify }}
+          IMAGE: ${{ needs.build.outputs.image }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          TAGS: ${{ needs.build.outputs.tags }}
+        run: bash -eo pipefail -c "$VERIFY"

@@ -1,0 +1,45 @@
+name: Version publish
+
+# Reusable: publishes the draft release version.yml made with `draft: true`, the last step of a caller
+# that attached its assets to it first (an immutable release takes no asset after it is published).
+# Call it from a job that `needs` the version job and every job that must succeed first, and gate it:
+#
+#   if: ${{ !cancelled() && needs.version.outputs.draft == 'true' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+#
+# If any needed job failed the draft stays: nothing is published, the tag stays where it was made, and
+# rerunning the run finds both and goes on. Publishing a published release is a no-op.
+# The caller grants `contents: write`. Runs on `ubuntu-slim`; `runs-on` overrides.
+on:
+  workflow_call:
+    inputs:
+      release-id:
+        description: "version.yml's `release-id` output"
+        type: string
+        required: true
+      latest:
+        description: "Mark the release as the repository's latest (false for a per-product tag prefix)"
+        type: boolean
+        default: true
+      runs-on:
+        description: 'Runner label'
+        type: string
+        default: ubuntu-slim
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Publish release
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ID: ${{ inputs.release-id }}
+          LATEST: ${{ inputs.latest }}
+        run: |
+          set -euo pipefail
+          gh api -X PATCH "repos/$REPO/releases/$ID" -F draft=false -f make_latest="$LATEST" --jq '"Published " + .tag_name + ": " + .html_url' | tee -a "$GITHUB_STEP_SUMMARY"

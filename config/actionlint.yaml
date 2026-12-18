@@ -1,0 +1,28 @@
+# Org-wide actionlint settings. security.yml loads this file via .github/actions/central-config.
+# Run locally with `actionlint -config-file config/actionlint.yaml`. A repo can add file-specific
+# `paths:` exceptions in `.github/actionlint.yaml`; each exception needs a reason.
+#
+# Every exception explains what syntax or finding it covers and why it is safe. Remove an entry once
+# the pinned actionlint (ACTIONLINT_VERSION in security.yml) supports that syntax.
+#
+# Keep `paths:` last: central-config appends repo-specific entries below it.
+
+paths:
+  .github/workflows/**/*.{yml,yaml}:
+    ignore:
+      # Generally available, unknown to actionlint 1.7.12: `concurrency.queue: max`.
+      - 'unexpected key "queue" for "concurrency" section'
+      # Generally available, unknown to actionlint 1.7.12: job `cache-mode`.
+      - 'unexpected key "cache-mode" for ".+" section'
+      # Generally available, unknown to actionlint 1.7.12: background and parallel steps
+      # (`background`, `wait`, `wait-all`, `cancel`, `parallel`).
+      - 'unexpected key "(background|wait|wait-all|cancel|parallel)" for ".+" section'
+      # `wait`/`parallel` steps omit `run` and `uses`. Real steps missing both are still rejected by
+      # GitHub when the workflow loads.
+      - 'step must run script with "run" section or run action with "uses" section'
+      # `uses: $/path` runs an action of the workflow's own repository at its own commit (same
+      # syntax as ./ but pinned with the workflow); actionlint 1.7.12 reads it as a repository
+      # reference without a ref.
+      - 'specifying action "\$/[^"]+" in invalid format because ref is missing'
+      # The same for a reusable workflow: `uses: $/.github/workflows/x.yml`.
+      - 'reusable workflow call "\$/[^"]+" at "uses" is not following the format'

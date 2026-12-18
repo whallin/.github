@@ -1,0 +1,153 @@
+name: Trivy image scan
+description: >-
+  Scan a container image (registry reference or a docker-save tarball) for fixed HIGH and CRITICAL
+  vulnerabilities and for secrets. Findings go to the job summary. The ignore file is the baseline:
+  the step fails only on findings that are not in it. Sets up its own Node.js (pinned, from the tool
+  cache) for the summary. Needs no Docker daemon, so it runs on ubuntu-slim for a tarball or a registry image.
+
+inputs:
+  image:
+    description: "Image reference to scan, pulled from its registry. Use this or `tarball`."
+    required: false
+    default: ""
+  tarball:
+    description: "Path to a `docker save` / OCI archive to scan. Use this or `image`."
+    required: false
+    default: ""
+  ignore-file:
+    description: "Path to a .trivyignore. Every entry needs a reason in a comment. A missing file means no ignores."
+    required: false
+    default: ".trivyignore"
+  fail:
+    description: "true: exit 1 on findings not in the ignore file. false: report only (use on schedule)."
+    required: false
+    default: "true"
+  severity:
+    description: "Severities that count, comma-separated. Empty: the org-wide list in config/trivy.yaml of whallin/.github."
+    required: false
+    default: ""
+  registry-username:
+    description: "Registry user for a private image (for ghcr.io: the actor)."
+    required: false
+    default: ""
+  registry-password:
+    description: "Registry password or token for a private image (for ghcr.io: a token with packages: read)."
+    required: false
+    default: ""
+  title:
+    description: "Heading of the summary section."
+    required: false
+    default: ""
+
+outputs:
+  findings:
+    description: "Number of findings not covered by the ignore file."
+    value: ${{ steps.scan.outputs.findings }}
+  report-file:
+    description: "Path of the Trivy JSON report (findings already filtered by the ignore file)."
+    value: ${{ steps.scan.outputs.report-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Node.js
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 26.15.0 # renovate: datasource=node-version depName=node
+        package-manager-cache: false
+    - name: Install Trivy
+      id: install
+      shell: bash
+      env:
+        TRIVY_VERSION: "0.77.0"
+        TRIVY_SHA256_AMD64: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+        TRIVY_SHA256_ARM64: fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595
+      run: |
+        set -euo pipefail
+        mkdir -p "$RUNNER_TEMP/trivy-bin" "$RUNNER_TEMP/trivy-dl"
+        # The runner's arch can be ARM; the release archive and its pinned checksum
+        # must match the runner's arch or the binary fails to exec.
+        case "$RUNNER_ARCH" in
+          X64) trivy_arch=64bit; sha256="$TRIVY_SHA256_AMD64" ;;
+          ARM64) trivy_arch=ARM64; sha256="$TRIVY_SHA256_ARM64" ;;
+          *) echo "unsupported RUNNER_ARCH: $RUNNER_ARCH" >&2; exit 1 ;;
+        esac
+        # Verified downloads are kept in the runner's tool cache, keyed by digest, so a version is
+        # fetched once.
+        cached="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/whallin-downloads/${sha256}"
+        if [ -f "$cached" ] && echo "${sha256}  $cached" | sha256sum -c --status -; then
+          cp "$cached" "$RUNNER_TEMP/trivy.tgz"
+        else
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/trivy.tgz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-${trivy_arch}.tar.gz"
+          echo "${sha256}  $RUNNER_TEMP/trivy.tgz" | sha256sum -c -
+          if mkdir -p "${cached%/*}" && cp "$RUNNER_TEMP/trivy.tgz" "$cached.$$"; then mv -f "$cached.$$" "$cached"; fi
+        fi
+        tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$RUNNER_TEMP/trivy-dl" trivy
+        install -m 0755 "$RUNNER_TEMP/trivy-dl/trivy" "$RUNNER_TEMP/trivy-bin/trivy"
+        echo "bin=$RUNNER_TEMP/trivy-bin/trivy" >> "$GITHUB_OUTPUT"
+        echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+    # The vulnerability DB comes from mirror.gcr.io, then ghcr.io (Trivy's default order). The cache
+    # keeps most runs off the registries' rate limits.
+    - name: Cache the Trivy databases
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/trivy-cache
+        key: trivy-db-${{ runner.os }}-${{ steps.install.outputs.day }}
+        restore-keys: trivy-db-${{ runner.os }}-
+
+    - name: Scan
+      id: scan
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        TARBALL: ${{ inputs.tarball }}
+        IGNORE_FILE: ${{ inputs.ignore-file }}
+        FAIL: ${{ inputs.fail }}
+        SEVERITY: ${{ inputs.severity }}
+        CENTRAL_TRIVY_CONFIG: ${{ github.action_path }}/../../../config/trivy.yaml
+        TITLE: ${{ inputs.title }}
+        TRIVY_USERNAME: ${{ inputs.registry-username }}
+        TRIVY_PASSWORD: ${{ inputs.registry-password }}
+        SUMMARIZE: ${{ github.action_path }}/summarize.js
+        TRIVY_CACHE_DIR: ${{ runner.temp }}/trivy-cache
+        TRIVY_BIN: ${{ steps.install.outputs.bin }}
+      run: |
+        set +e -uo pipefail
+        if [ -n "$IMAGE" ] && [ -n "$TARBALL" ]; then echo "::error::Set image or tarball, not both"; exit 1; fi
+        if [ -z "$IMAGE" ] && [ -z "$TARBALL" ]; then echo "::error::Set image or tarball"; exit 1; fi
+        if [ -z "$SEVERITY" ]; then
+          SEVERITY="$(awk '/^severity:/ { p = 1; next } /^[^ #-]/ { p = 0 } p && /^[[:space:]]*-/ { gsub(/[ -]/, ""); printf "%s%s", s, $0; s = "," }' "$CENTRAL_TRIVY_CONFIG")"
+        fi
+        args=(image --scanners vuln,secret --severity "$SEVERITY" --ignore-unfixed --format json
+          --output "$RUNNER_TEMP/trivy-image.json")
+        ignore=""
+        if [ -n "$IGNORE_FILE" ] && [ -f "$IGNORE_FILE" ]; then
+          ignore="$IGNORE_FILE"
+          # Every entry needs a reason: a comment on the line above or after it.
+          if ! awk '
+            /^[[:space:]]*$/ { prev = ""; next }
+            /^[[:space:]]*#/ { prev = "c"; next }
+            { if (prev != "c" && $0 !~ /#/) { printf "::error file=%s,line=%d::Entry without a reason; add a comment above it\n", FILENAME, NR; bad = 1 } prev = "" }
+            END { exit bad }' "$ignore"; then exit 1; fi
+          args+=(--ignorefile "$ignore")
+        elif [ -n "$IGNORE_FILE" ]; then
+          # trivy rejects a missing --ignorefile; an empty one means no ignores.
+          : > "$RUNNER_TEMP/empty.trivyignore"
+          args+=(--ignorefile "$RUNNER_TEMP/empty.trivyignore")
+        fi
+        if [ -n "$TARBALL" ]; then args+=(--input "$TARBALL"); else args+=("$IMAGE"); fi
+        rc=0
+        for attempt in 1 2 3; do
+          "$TRIVY_BIN" "${args[@]}" > "$RUNNER_TEMP/trivy-image.log" 2>&1 && { rc=0; break; }
+          rc=$?
+          sleep $((attempt * 15))
+        done
+        if [ "$rc" -ne 0 ]; then
+          echo "::error title=Trivy::trivy image failed with exit code $rc"
+          tail -n 30 "$RUNNER_TEMP/trivy-image.log"
+          exit 1
+        fi
+        echo "report-file=$RUNNER_TEMP/trivy-image.json" >> "$GITHUB_OUTPUT"
+        TITLE="${TITLE:-${IMAGE:-$TARBALL}}" IGNORE="$ignore" node "$SUMMARIZE" "$RUNNER_TEMP/trivy-image.json"
