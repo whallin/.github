@@ -1,0 +1,13 @@
+# Directories skipped by Opengrep and Trivy Dockerfile scans (security.yml), combined with the
+# caller's `exclude` input. One path per line relative to the scanned root, with a comment explaining
+# why. Dependencies and build outputs are covered by OSV-Scanner and native audits, not SAST/config scans.
+
+# Installed dependencies (JavaScript).
+node_modules
+# Build output (Vite, bundlers, Go, and Python builds).
+dist
+build
+# SvelteKit build and generated type output.
+.svelte-kit
+# Cargo build output.
+target

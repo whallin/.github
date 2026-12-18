@@ -1,0 +1,9 @@
+# Org-wide Trivy settings. security.yml (Dockerfile scan) and actions/trivy-image read `severity`
+# from this file, which also works locally with `trivy --config config/trivy.yaml`.
+# Skipped directories live in scan-excludes.txt; accepted findings live per repo in `.trivyignore`
+# (every entry requires a reason, or the scan fails).
+#
+# Only HIGH and CRITICAL block PRs. Keep keys flat so workflows can parse them without a YAML parser.
+severity:
+  - HIGH
+  - CRITICAL
